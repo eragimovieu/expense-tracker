@@ -1,0 +1,90 @@
+# CI: runs on every push to a branch and on every pull request. The deploy
+# workflow also calls it (workflow_call), so main is only deployed if this passes.
+name: CI
+
+on:
+  push:
+    branches-ignore: [main]  # main is covered by the deploy workflow, which calls this
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [expenses, budgets]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      # Throwaway SQL Server for the tests. Never Azure SQL: every connection
+      # to Azure would wake the database up and cost money. The sa password is
+      # random per run, so no password is written in this file.
+      - name: Start SQL Server
+        run: |
+          SA_PASSWORD="Ci1-$(openssl rand -hex 16)"
+          echo "::add-mask::$SA_PASSWORD"
+          echo "TEST_DATABASE_URL=mssql://sa:${SA_PASSWORD}@localhost:1433/master" >> "$GITHUB_ENV"
+          docker run -d --name sqlserver -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$SA_PASSWORD" \
+            -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+          for i in $(seq 1 60); do
+            if docker exec sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa \
+                 -P "$SA_PASSWORD" -C -b -Q "SELECT 1" -o /dev/null; then exit 0; fi
+            sleep 2
+          done
+          echo "SQL Server did not start"; docker logs sqlserver; exit 1
+
+      # .coveragerc limits coverage to the core logic; below 70% fails the job.
+      - name: Test with coverage
+        run: pytest --cov=. --cov-report=term-missing --cov-fail-under=70
+
+  openapi:
+    name: Validate OpenAPI documents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install openapi-spec-validator==0.7.1
+      - run: openapi-spec-validator services/expenses/openapi.yaml
+      - run: openapi-spec-validator services/budgets/openapi.yaml
+
+  seam:
+    name: Cross-seam test on the compose stack (and image builds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Builds both service images; a failed build fails the pipeline.
+      - name: Build and start the stack
+        run: docker compose up -d --build
+      - run: pip install pytest==8.3.4 requests==2.32.4
+      - name: Integration test across the seam
+        run: pytest tests/integration -v
+      - name: Logs if something failed
+        if: failure()
+        run: docker compose logs --tail 80
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

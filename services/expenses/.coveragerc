@@ -1,0 +1,7 @@
+# Coverage counts the core logic only (the 70% gate in CI).
+# Routes and app wiring are exercised by test_api.py but not counted.
+[run]
+include =
+    service.py
+    utils.py
+    expenses_client.py

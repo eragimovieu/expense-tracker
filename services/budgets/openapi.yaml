@@ -1,0 +1,144 @@
+openapi: 3.0.3
+info:
+  title: Budgets service
+  version: "1.0"
+  description: >
+    Owns the budgets table. Gets spending from the expenses service
+    (GET /api/expenses/totals, 3 s timeout). If that call fails, the status
+    still returns the limits with spending_available false (ADR-6).
+    Amounts are integer cents in answers. Errors are {"error": "..."}.
+servers:
+  - url: http://localhost:8002
+paths:
+  /api/budgets/status:
+    get:
+      summary: Budgets of one month with spending, status and unbudgeted categories
+      parameters:
+        - name: month
+          in: query
+          required: false
+          description: YYYY-MM, defaults to the current month
+          schema: { $ref: "#/components/schemas/Month" }
+      responses:
+        "200":
+          description: >
+            The report. With spending_available false, spent_cents,
+            remaining_cents and percent_used are null and status is "unknown".
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatusReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/budgets:
+    post:
+      summary: Create a budget, or change the limit of an existing one
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category, monthly_limit]
+              properties:
+                category: { type: string, maxLength: 40 }
+                monthly_limit:
+                  description: Euros as typed, e.g. "300"; at most 2 decimals
+                  oneOf:
+                    - type: string
+                    - type: number
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [category, monthly_limit_cents]
+                properties:
+                  category: { type: string }
+                  monthly_limit_cents: { type: integer, minimum: 1 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/budgets/{budget_id}:
+    delete:
+      summary: Remove a budget
+      parameters:
+        - name: budget_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "204": { description: Removed }
+        "404":
+          description: No such budget
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /health:
+    get:
+      summary: Can this service read and write its own database? (Doesn't check expenses.)
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "503":
+          description: The database can't be reached
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+components:
+  schemas:
+    Month:
+      type: string
+      pattern: '^\d{4}-(0[1-9]|1[0-2])$'
+      example: "2026-11"
+    BudgetRow:
+      type: object
+      required: [id, category, limit_cents, spent_cents, remaining_cents, percent_used, status]
+      properties:
+        id: { type: integer }
+        category: { type: string }
+        limit_cents: { type: integer }
+        spent_cents: { type: integer, nullable: true }
+        remaining_cents: { type: integer, nullable: true }
+        percent_used: { type: integer, nullable: true }
+        status: { type: string, enum: [ok, warning, over, unknown] }
+    StatusReport:
+      type: object
+      required: [month, spending_available, budgets, unbudgeted]
+      properties:
+        month: { $ref: "#/components/schemas/Month" }
+        spending_available: { type: boolean }
+        budgets:
+          type: array
+          items: { $ref: "#/components/schemas/BudgetRow" }
+        unbudgeted:
+          type: object
+          additionalProperties: { type: integer }
+          example: { taxi: 1200 }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+    Health:
+      type: object
+      required: [status, db, version]
+      properties:
+        status: { type: string, enum: [ok, error] }
+        db: { type: string, enum: [ok, error] }
+        version: { type: string, description: Git commit SHA of the deployed image }
+  responses:
+    BadRequest:
+      description: Invalid input
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: The database is starting up (try again in a few seconds)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

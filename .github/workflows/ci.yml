@@ -57,14 +57,16 @@ jobs:
         run: pytest --cov=. --cov-report=term-missing --cov-fail-under=70
 
   openapi:
-    name: Validate OpenAPI documents
+    name: Validate system.yaml and the OpenAPI documents
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install openapi-spec-validator==0.7.1
+      - run: pip install openapi-spec-validator==0.7.1 check-jsonschema==0.29.4
+      - name: system.yaml against system.schema.json
+        run: check-jsonschema --schemafile system.schema.json system.yaml
       - run: openapi-spec-validator services/expenses/openapi.yaml
       - run: openapi-spec-validator services/budgets/openapi.yaml
 

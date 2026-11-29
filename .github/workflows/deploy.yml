@@ -1,0 +1,150 @@
+# CD: runs on every push to main, which only happens by merging a pull request.
+# It runs CI first (ci.yml) and deploys only if CI passed on the same commit.
+# After the one-time setup (infra/setup.sh), this workflow is the only thing
+# that changes anything on Azure.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy  # two merges in a row deploy one after the other, never at once
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write  # push the images to GHCR
+      id-token: write  # sign in to Azure with OIDC: no Azure password is stored
+    env:
+      PREFIX: ${{ vars.PREFIX }}
+      RG: ${{ vars.RESOURCE_GROUP }}
+      UI_STORAGE: ${{ vars.UI_STORAGE }}
+      IMAGE_BASE: ghcr.io/${{ github.repository_owner }}/expense-tracker
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tagged with the commit SHA, so each deploy points at an exact build.
+      # provenance: false, or Azure can't pull the image from GHCR.
+      - name: Build and push the expenses image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/expenses
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE_BASE }}-expenses:${{ github.sha }}
+            ${{ env.IMAGE_BASE }}-expenses:latest
+
+      - name: Build and push the budgets image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/budgets
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE_BASE }}-budgets:${{ github.sha }}
+            ${{ env.IMAGE_BASE }}-budgets:latest
+
+      - name: Sign in to Azure (OIDC, as the managed identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Look up the addresses
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          web=$(az storage account show -n "$UI_STORAGE" -g "$RG" --query primaryEndpoints.web -o tsv)
+          echo "UI_ORIGIN=${web%/}" >> "$GITHUB_ENV"
+          for svc in expenses budgets; do
+            fqdn=$(az containerapp show -n "$PREFIX-$svc" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+            echo "${svc^^}_URL=https://$fqdn" >> "$GITHUB_ENV"
+          done
+          # Azure SQL: user@server form, URL-encoded (%40), works with every driver.
+          echo "SQL_HOST=$PREFIX-sql.database.windows.net" >> "$GITHUB_ENV"
+
+      # The connection string is a Container Apps secret, read through
+      # secretref:, never a plain environment variable. Min 0 / max 1 replicas:
+      # scale to zero when idle, and migrations never run twice at once (ADR-8).
+      - name: Deploy the expenses service
+        env:
+          DB_PASSWORD: ${{ secrets.EXPENSES_DB_PASSWORD }}
+        run: |
+          app="$PREFIX-expenses"
+          az containerapp secret set -n "$app" -g "$RG" -o none --only-show-errors \
+            --secrets "database-url=mssql://expenses_app%40$PREFIX-sql:$DB_PASSWORD@$SQL_HOST:1433/$PREFIX-expenses-db"
+          az containerapp update -n "$app" -g "$RG" -o none --only-show-errors \
+            --image "$IMAGE_BASE-expenses:$SHA" \
+            --min-replicas 0 --max-replicas 1 \
+            --set-env-vars PORT=8001 DATABASE_URL=secretref:database-url \
+              "CORS_ORIGINS=$UI_ORIGIN" "GIT_SHA=$SHA"
+          az containerapp ingress update -n "$app" -g "$RG" --target-port 8001 -o none --only-show-errors
+
+      - name: Deploy the budgets service
+        env:
+          DB_PASSWORD: ${{ secrets.BUDGETS_DB_PASSWORD }}
+        run: |
+          app="$PREFIX-budgets"
+          az containerapp secret set -n "$app" -g "$RG" -o none --only-show-errors \
+            --secrets "database-url=mssql://budgets_app%40$PREFIX-sql:$DB_PASSWORD@$SQL_HOST:1433/$PREFIX-budgets-db"
+          az containerapp update -n "$app" -g "$RG" -o none --only-show-errors \
+            --image "$IMAGE_BASE-budgets:$SHA" \
+            --min-replicas 0 --max-replicas 1 \
+            --set-env-vars PORT=8002 DATABASE_URL=secretref:database-url \
+              "EXPENSES_URL=$EXPENSES_URL" EXPENSES_TIMEOUT_S=3 \
+              "CORS_ORIGINS=$UI_ORIGIN" "GIT_SHA=$SHA"
+          az containerapp ingress update -n "$app" -g "$RG" --target-port 8002 -o none --only-show-errors
+
+      # config.js is generated here with the Azure URLs, so the pages never
+      # hardcode them. The account key is fetched with the identity's
+      # Contributor role and masked; it isn't stored anywhere.
+      - name: Upload the UI to the storage static website
+        run: |
+          cat > ui/config.js <<EOF
+          // Written by the deploy workflow for commit $SHA.
+          window.APP_CONFIG = {
+            EXPENSES_URL: "$EXPENSES_URL",
+            BUDGETS_URL: "$BUDGETS_URL",
+          };
+          EOF
+          key=$(az storage account keys list -n "$UI_STORAGE" -g "$RG" --query "[0].value" -o tsv)
+          echo "::add-mask::$key"
+          az storage blob upload-batch --account-name "$UI_STORAGE" --account-key "$key" \
+            -d '$web' -s ui --overwrite -o none --only-show-errors
+          echo "UI: $UI_ORIGIN"
+
+      # The first request after idle starts the container and may find the
+      # database paused (up to a minute to resume), so keep trying for ~6 min.
+      # It must answer 200 with this commit's SHA, i.e. the new revision.
+      - name: Check /health on both services
+        run: |
+          for url in "$EXPENSES_URL" "$BUDGETS_URL"; do
+            ok=""
+            for i in $(seq 1 24); do
+              code=$(curl -s -o health.json -w '%{http_code}' --max-time 60 "$url/health" || true)
+              if [ "$code" = "200" ] && grep -q "$SHA" health.json; then ok=1; break; fi
+              echo "$url/health answered $code, waiting ($i/24)"
+              sleep 10
+            done
+            [ -n "$ok" ] || { echo "$url/health never returned 200 for $SHA"; exit 1; }
+            echo "$url/health: $(cat health.json)"
+          done

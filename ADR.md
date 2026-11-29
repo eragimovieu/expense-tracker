@@ -95,3 +95,16 @@ Decision: `ci.yml` runs on every push to a branch, on every pull request, and fr
 Alternatives considered: Only a stubbed expenses service for the seam test, rejected as the main test because the bug I actually hit (the DNS lookup of a stopped container hanging past the timeout) only shows up with real containers and a real network. A SQL Server "services:" container in the workflow, rejected because its password would have to be written in the workflow file or stored as a secret; starting it in a step lets me generate a random one. Running the integration test after deploy against Azure, rejected because it would write test data into the real databases and wake them on every run.
 
 Consequences: CI takes a few minutes, because it starts SQL Server three times (once per service job, once in compose). The 70% gate counts only core logic, so a route without a test doesn't fail the build; the API tests cover the main routes anyway. Deliberately not tested: the UI JavaScript (checked by hand in the browser), anything specific to Azure (cold starts, OIDC, the real Azure SQL login), which only the post-deploy health check covers, and load or performance. A broken migration would be caught by CI (it runs every migration against a fresh database), but not a migration that is slow on a large table.
+
+## 10. Not built: a gateway in front of the two services
+Date: 2026-11-29
+
+Status: Decided
+
+Context: The browser calls two services on two different addresses, and both have to allow the UI's origin through CORS. A common answer is a third container, a gateway or reverse proxy, so the UI and both APIs share one address. The brief lists it as out of scope and limits the system to two service containers.
+
+Decision: Don't build it. The UI gets both service URLs from `config.js`, and each service allows only the UI's origin through `CORS_ORIGINS`.
+
+Alternatives considered: An nginx or Azure API Management gateway serving `/api/expenses/*` and `/api/budgets/*` under one host. That would remove CORS completely, hide the two Container App addresses, and give one place for logging, rate limiting and, later, login (ADR-5). It would also be a third container to build, deploy and keep warm, one more hop with its own cold start on every request, and a fixed cost if it were API Management.
+
+Consequences: The two service addresses are public, and CORS has to stay right in both services, but the system has one moving part less and no extra cold start. It would be worth building once login exists (ADR-5), because checking the session in one place is simpler than in every service; once there are more than two or three services; or if the app needs one public domain or rate limiting against abuse.

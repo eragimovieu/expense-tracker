@@ -12,6 +12,13 @@ def test_set_budget_creates_then_updates(conn):
     assert len(budgets) == 1
     assert budgets[0]["category"] == "groceries"
     assert budgets[0]["monthly_limit_cents"] == 32050
+    assert budgets[0]["warning_percent"] == 80
+
+
+def test_updating_the_limit_keeps_a_custom_warning_percent(conn):
+    service.set_budget(conn, "coffee", "40", warning_percent=50)
+    saved = service.set_budget(conn, "coffee", "45")
+    assert saved == {"category": "coffee", "monthly_limit_cents": 4500, "warning_percent": 50}
 
 
 @pytest.mark.parametrize(("category", "limit"), [("", "300"), ("rent", "0"), ("rent", "-5")])

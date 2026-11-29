@@ -5,32 +5,56 @@ in as a {category: cents} dict that the route got from the expenses service
 (expenses_client.py). Nothing in this file makes HTTP calls, so the rules can
 be tested with a plain dict.
 """
-from utils import normalize_category, parse_amount
+from utils import ValidationError, normalize_category, parse_amount
 
-WARNING_RATIO = 0.8  # a budget turns "warning" once 80% of it is used
+DEFAULT_WARNING_PERCENT = 80  # same as the database default (migration 002)
 
 
-def set_budget(conn, category, monthly_limit):
-    """Create a budget for a category, or change the limit if it exists."""
+def parse_warning_percent(value):
+    """None means 'not given'. Otherwise a whole number from 1 to 100."""
+    if value is None or value == "":
+        return None
+    try:
+        percent = int(str(value).strip())
+    except ValueError:
+        raise ValidationError("Warning percent must be a whole number.") from None
+    if not 1 <= percent <= 100:
+        raise ValidationError("Warning percent must be between 1 and 100.")
+    return percent
+
+
+def set_budget(conn, category, monthly_limit, warning_percent=None):
+    """Create a budget for a category, or change it if it exists. Without a
+    warning_percent, a new budget gets the default (80) and an existing one
+    keeps the one it has."""
     category = normalize_category(category)
     limit_cents = parse_amount(monthly_limit)
+    percent = parse_warning_percent(warning_percent)
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE budgets SET monthly_limit_cents = %s WHERE category = %s",
-        (limit_cents, category),
+        "UPDATE budgets SET monthly_limit_cents = %s, "
+        "warning_percent = COALESCE(%s, warning_percent) WHERE category = %s",
+        (limit_cents, percent, category),
     )
     if cursor.rowcount == 0:
         cursor.execute(
-            "INSERT INTO budgets (category, monthly_limit_cents) VALUES (%s, %s)",
-            (category, limit_cents),
+            "INSERT INTO budgets (category, monthly_limit_cents, warning_percent) "
+            "VALUES (%s, %s, %s)",
+            (category, limit_cents, percent or DEFAULT_WARNING_PERCENT),
         )
     conn.commit()
-    return {"category": category, "monthly_limit_cents": limit_cents}
+    cursor.execute(
+        "SELECT category, monthly_limit_cents, warning_percent FROM budgets WHERE category = %s",
+        (category,),
+    )
+    return dict(cursor.fetchone())
 
 
 def list_budgets(conn):
     cursor = conn.cursor()
-    cursor.execute("SELECT id, category, monthly_limit_cents FROM budgets ORDER BY category")
+    cursor.execute(
+        "SELECT id, category, monthly_limit_cents, warning_percent FROM budgets ORDER BY category"
+    )
     return [dict(row) for row in cursor.fetchall()]
 
 
@@ -43,11 +67,12 @@ def delete_budget(conn, budget_id):
     return deleted
 
 
-def classify(spent_cents, limit_cents):
-    """'ok' below 80%, 'warning' from 80% up to exactly the limit, 'over' above it."""
+def classify(spent_cents, limit_cents, warning_percent=DEFAULT_WARNING_PERCENT):
+    """'ok' below the warning percent (80 by default), 'warning' from there up
+    to exactly the limit, 'over' above it. Whole-number maths, no floats."""
     if spent_cents > limit_cents:
         return "over"
-    if spent_cents >= limit_cents * WARNING_RATIO:
+    if spent_cents * 100 >= limit_cents * warning_percent:
         return "warning"
     return "ok"
 
@@ -59,6 +84,7 @@ def budget_status(budgets, totals):
     for budget in budgets:
         limit_cents = budget["monthly_limit_cents"]
         spent_cents = totals.get(budget["category"], 0)
+        warning_percent = budget.get("warning_percent", DEFAULT_WARNING_PERCENT)
         rows.append(
             {
                 "id": budget["id"],
@@ -67,7 +93,8 @@ def budget_status(budgets, totals):
                 "spent_cents": spent_cents,
                 "remaining_cents": limit_cents - spent_cents,
                 "percent_used": round(spent_cents * 100 / limit_cents),
-                "status": classify(spent_cents, limit_cents),
+                "warning_percent": warning_percent,
+                "status": classify(spent_cents, limit_cents, warning_percent),
             }
         )
     return rows
@@ -84,6 +111,7 @@ def limits_only(budgets):
             "spent_cents": None,
             "remaining_cents": None,
             "percent_used": None,
+            "warning_percent": budget.get("warning_percent", DEFAULT_WARNING_PERCENT),
             "status": "unknown",
         }
         for budget in budgets

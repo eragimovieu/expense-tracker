@@ -46,6 +46,13 @@ paths:
                   oneOf:
                     - type: string
                     - type: number
+                warning_percent:
+                  description: >
+                    Status turns "warning" from this % of the limit. Optional:
+                    80 for a new budget, unchanged for an existing one.
+                  type: integer
+                  minimum: 1
+                  maximum: 100
       responses:
         "200":
           description: Saved
@@ -53,10 +60,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [category, monthly_limit_cents]
+                required: [category, monthly_limit_cents, warning_percent]
                 properties:
                   category: { type: string }
                   monthly_limit_cents: { type: integer, minimum: 1 }
+                  warning_percent: { type: integer, minimum: 1, maximum: 100 }
         "400": { $ref: "#/components/responses/BadRequest" }
         "503": { $ref: "#/components/responses/Unavailable" }
   /api/budgets/{budget_id}:
@@ -97,7 +105,8 @@ components:
       example: "2026-11"
     BudgetRow:
       type: object
-      required: [id, category, limit_cents, spent_cents, remaining_cents, percent_used, status]
+      required:
+        [id, category, limit_cents, spent_cents, remaining_cents, percent_used, warning_percent, status]
       properties:
         id: { type: integer }
         category: { type: string }
@@ -105,6 +114,7 @@ components:
         spent_cents: { type: integer, nullable: true }
         remaining_cents: { type: integer, nullable: true }
         percent_used: { type: integer, nullable: true }
+        warning_percent: { type: integer, minimum: 1, maximum: 100 }
         status: { type: string, enum: [ok, warning, over, unknown] }
     StatusReport:
       type: object

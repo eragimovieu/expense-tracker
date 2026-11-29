@@ -40,7 +40,9 @@ def status():
 @bp.post("/api/budgets")
 def save_budget():
     data = json_body()
-    budget = service.set_budget(get_db(), data.get("category"), data.get("monthly_limit"))
+    budget = service.set_budget(
+        get_db(), data.get("category"), data.get("monthly_limit"), data.get("warning_percent")
+    )
     return jsonify(budget), 200
 
 

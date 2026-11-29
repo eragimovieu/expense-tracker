@@ -37,6 +37,18 @@ def test_status_degrades_when_expenses_is_down(client, monkeypatch):
 
 def test_save_and_delete_budget(client):
     saved = client.post("/api/budgets", json={"category": "coffee", "monthly_limit": "40"})
-    assert saved.get_json() == {"category": "coffee", "monthly_limit_cents": 4000}
+    assert saved.get_json() == {
+        "category": "coffee",
+        "monthly_limit_cents": 4000,
+        "warning_percent": 80,
+    }
+    custom = client.post(
+        "/api/budgets", json={"category": "coffee", "monthly_limit": "40", "warning_percent": 50}
+    )
+    assert custom.get_json()["warning_percent"] == 50
+    bad = client.post(
+        "/api/budgets", json={"category": "coffee", "monthly_limit": "40", "warning_percent": 0}
+    )
+    assert bad.status_code == 400
     assert client.post("/api/budgets", json=["not", "an", "object"]).status_code == 400
     assert client.delete("/api/budgets/999999").status_code == 404

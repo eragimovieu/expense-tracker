@@ -55,3 +55,29 @@ def test_limits_only_when_spending_is_unavailable():
     assert rows[0]["limit_cents"] == 30000
     assert rows[0]["spent_cents"] is None
     assert rows[0]["percent_used"] is None
+
+
+def test_classify_with_a_custom_warning_percent():
+    assert service.classify(4999, 10000, 50) == "ok"
+    assert service.classify(5000, 10000, 50) == "warning"
+    assert service.classify(9999, 10000, 100) == "ok"  # 100 means: only warn at the limit
+
+
+def test_budget_status_uses_each_budgets_own_threshold():
+    budgets = [{"id": 1, "category": "coffee", "monthly_limit_cents": 1000, "warning_percent": 50}]
+    (row,) = service.budget_status(budgets, {"coffee": 600})
+    assert row["status"] == "warning"
+    assert row["warning_percent"] == 50
+
+
+@pytest.mark.parametrize(("typed", "expected"), [(None, None), ("", None), ("75", 75), (1, 1)])
+def test_parse_warning_percent(typed, expected):
+    assert service.parse_warning_percent(typed) == expected
+
+
+@pytest.mark.parametrize("typed", ["0", "101", "abc", "7.5"])
+def test_parse_warning_percent_rejects(typed):
+    from utils import ValidationError
+
+    with pytest.raises(ValidationError):
+        service.parse_warning_percent(typed)
